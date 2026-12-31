@@ -1,0 +1,9 @@
+# LF everywhere, also on Windows checkouts: tests and fixtures compare exact text.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff2 binary
+*.zip binary
+*.pdf binary
+# Fixtures stay byte-for-byte (some test CRLF input on purpose).
+tests/fixtures/** -text

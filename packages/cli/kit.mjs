@@ -8,6 +8,7 @@
 //   kit 'sql format | sql case --keywords upper' models/ -o fixed/   batch: every .sql file, into fixed/
 //   kit sql format models/*.sql --in-place                            batch: overwrite the files
 //   kit 'images strip | pdf from-images' receipts/ -o receipts.pdf    all the files into one
+//   kit data csv-pieces big.csv -o pieces/                            one big file into many, of any size
 //   kit help dev encode        kit ls        kit ls --json
 //   kit --session q3 data csv-clean people.csv    record the run in the saved session "q3"
 //   kit session ls             kit session show q3        kit session rm q3
@@ -17,7 +18,7 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve, relative } from "node:path";
-import { batchFiles, combineFiles, isDir, readPath, toBytes } from "./batch-fs.mjs";
+import { batchFiles, combineFiles, cutFiles, cutsFiles, cutSummary, isDir, readPath, toBytes } from "./batch-fs.mjs";
 import { readSession, writeSession, deleteSession, listSessions, listText } from "./session-fs.mjs";
 import {
   createRegistry, tools, planPipe, runPipe, togetherAt, findTool, hasPipe, parsePipe, tokenize,
@@ -39,6 +40,7 @@ const usage = () =>
     "  kit '<flow>' <folder|files…> [-o <dir>]      batch: run on each file, write to a folder (default kit-out/)",
     "  kit '<flow>' <folder|files…> --in-place      batch: overwrite each file with its result",
     "  kit '<flow>' <folder|files…> -o <file>       with a step that puts files together: one result from them all",
+    "  kit data csv-pieces <file> [-o <dir>]        cut a CSV of any size into smaller files (default kit-out/)",
     "  kit help <tool>    kit ls [category] [--json]    kit version",
     "  kit session ls | show <name|file> [--json] | rm <name>     saved sessions (shared with MCP and the web app)",
     "",
@@ -176,6 +178,35 @@ async function batch(plan, opts, io, signal) {
   if (res.failed) io.exitCode = 1;
 }
 
+/** One file into many: read and written bit by bit, so its size doesn't matter. */
+async function cut(plan, opts, io, signal) {
+  const { args } = plan.steps[0];
+  if (opts.inPlace) throw fail("BAD_PARAM", `${plan.steps[0].id} makes several files, so it can't write in place.`, "Use -o <folder>.");
+  if (!args.length && process.stdin.isTTY) return void (await gatherInput(plan)); // says what's missing
+  const outDir = opts.out ?? "kit-out";
+  const progress = io.stderr.isTTY && !opts.json;
+  let res;
+  try {
+    res = await cutFiles(registry, plan, {
+      paths: args, stdin: args.length ? null : process.stdin, outDir, signal,
+      onProgress: (f, note) => progress && io.stderr.write(`\r${f ? `${Math.floor(f * 100)}% ` : ""}${note}`.slice(0, 78).padEnd(78)),
+    });
+  } finally {
+    if (progress) io.stderr.write(`\r${" ".repeat(78)}\r`);
+  }
+  if (opts.json) {
+    const files = res.files.map((f) => (f.error ? { file: f.file, error: f.error.toJSON() } : f));
+    io.stdout.write(JSON.stringify({ ok: res.ok, failed: res.failed, skipped: res.skipped, out: outDir, files }, null, 2) + "\n");
+  } else {
+    for (const f of res.files) {
+      const name = res.files.length > 1 ? `${f.file}: ` : "";
+      io.stderr.write(f.error ? `✗ ${name}${formatError(f.error)}\n` : `${name}${cutSummary(f)} in ${relative(process.cwd(), resolve(f.out)) || "."}/\n`);
+    }
+    if (res.skipped) io.stderr.write(`${res.skipped} skipped\n`);
+  }
+  if (res.failed) io.exitCode = 1;
+}
+
 function list(rest, opts) {
   const cat = rest[1];
   if (cat && !Object.hasOwn(CATEGORIES, cat)) throw fail("NOT_FOUND", `No category "${cat}".`, `Categories: ${Object.keys(CATEGORIES).join(", ")}.`);
@@ -243,6 +274,8 @@ export async function main(argv, io = process) {
     steps = typeof parsed === "string" ? 2 : parsed.steps.length;
     plan = planPipe(registry, parsed);
     steps = plan.steps.length;
+    // -o pieces.zip asks for one file: that goes the usual way, in memory.
+    if (cutsFiles(registry, plan) && !/\.zip$/i.test(opts.out ?? "")) return await cut(plan, opts, io, ac.signal);
     if (await isCombine(plan, opts)) {
       const { output, name, from, skipped } = await combineFiles(registry, plan, { paths: plan.steps[0].args, signal: ac.signal });
       const bytes = toBytes(output);

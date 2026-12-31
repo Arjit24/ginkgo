@@ -24,6 +24,7 @@ export function manPage(m) {
     m.description,
     "",
     `Category: ${CATEGORIES[m.category]}    Input: ${input}    Output: ${m.output.type}`,
+    ...(m.output.note ? [m.output.note] : []),
     "",
     "Options:",
     ...(opts.length ? opts.map((o) => `  ${o.flag.padEnd(w)}  ${o.text}`) : ["  (none)"]),

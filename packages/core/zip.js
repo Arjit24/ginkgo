@@ -11,9 +11,9 @@ const CRC_TABLE = (() => {
   return t;
 })();
 
-/** CRC-32 of bytes (the checksum ZIP uses). */
-export function crc32(bytes) {
-  let c = 0xffffffff;
+/** CRC-32 of bytes (the checksum ZIP uses). Give the last result as `before` to go on from it. */
+export function crc32(bytes, before = 0) {
+  let c = before ^ 0xffffffff;
   for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
@@ -34,13 +34,28 @@ function cleanPath(p) {
   return parts.join("/");
 }
 
+/** The most a zip can hold, in bytes: its sizes are 32-bit numbers here. */
+export const ZIP_MAX = 0xffffffff;
+
 /**
  * Build a ZIP archive.
  * @param {{ path: string, data: string | Uint8Array }[]} files
  * @param {{ date?: Date }} [opts]
  * @returns {Uint8Array}
  */
-export function zip(files, { date = new Date() } = {}) {
+export function zip(files, opts) {
+  const parts = zipParts(files, opts);
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) out.set(p, at), (at += p.length);
+  return out;
+}
+
+/**
+ * The same archive as a list of parts, for `new Blob(parts)`. A file's data can then also
+ * be a Blob, which the browser can keep out of memory; give its `size` and `crc` with it.
+ */
+export function zipParts(files, { date = new Date() } = {}) {
   const enc = new TextEncoder();
   const { time, date: day } = dosTime(date);
   const entries = [];
@@ -52,35 +67,44 @@ export function zip(files, { date = new Date() } = {}) {
     seen.add(path);
     const name = enc.encode(path);
     const data = typeof f.data === "string" ? enc.encode(f.data) : f.data;
-    entries.push({ name, data, crc: crc32(data), offset });
-    offset += 30 + name.length + data.length;
+    const size = f.size ?? data.length;
+    entries.push({ name, data, size, crc: f.crc ?? crc32(data), offset });
+    offset += 30 + name.length + size;
   }
-  if (offset > 0xffffffff || entries.length > 0xffff) throw new Error("Too much for one zip (over 4 GB or 65,535 files).");
+  if (offset > ZIP_MAX || entries.length > 0xffff) throw new Error("Too much for one zip (over 4 GB or 65,535 files).");
 
   const centralSize = entries.reduce((n, e) => n + 46 + e.name.length, 0);
-  const out = new Uint8Array(offset + centralSize + 22);
-  const view = new DataView(out.buffer);
-  let p = 0;
+  let out;
+  let view;
+  let p;
+  const block = (size) => {
+    out = new Uint8Array(size);
+    view = new DataView(out.buffer);
+    p = 0;
+    return out;
+  };
   const u16 = (v) => { view.setUint16(p, v, true); p += 2; };
   const u32 = (v) => { view.setUint32(p, v, true); p += 4; };
   const bytes = (b) => { out.set(b, p); p += b.length; };
   const FLAGS = 0x0800; // file names are UTF-8
 
+  const parts = [];
   for (const e of entries) {
+    parts.push(block(30 + e.name.length), e.data);
     u32(0x04034b50); u16(20); u16(FLAGS); u16(0); u16(time); u16(day);
-    u32(e.crc); u32(e.data.length); u32(e.data.length); u16(e.name.length); u16(0);
-    bytes(e.name); bytes(e.data);
+    u32(e.crc); u32(e.size); u32(e.size); u16(e.name.length); u16(0);
+    bytes(e.name);
   }
-  const centralStart = p;
+  parts.push(block(centralSize + 22));
   for (const e of entries) {
     u32(0x02014b50); u16(20); u16(20); u16(FLAGS); u16(0); u16(time); u16(day);
-    u32(e.crc); u32(e.data.length); u32(e.data.length); u16(e.name.length);
+    u32(e.crc); u32(e.size); u32(e.size); u16(e.name.length);
     u16(0); u16(0); u16(0); u16(0); u32(0); u32(e.offset);
     bytes(e.name);
   }
   u32(0x06054b50); u16(0); u16(0); u16(entries.length); u16(entries.length);
-  u32(centralSize); u32(centralStart); u16(0);
-  return out;
+  u32(centralSize); u32(offset); u16(0);
+  return parts;
 }
 
 /** The file names in a zip (from its central directory), e.g. to show what a result holds. */

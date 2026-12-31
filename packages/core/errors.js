@@ -43,6 +43,9 @@ export function toToolError(err) {
   if (err?.name === "AbortError") {
     return new ToolError(ErrorCodes.CANCELLED, "The job was cancelled.");
   }
+  if (err?.code === "ENOSPC" || err?.name === "QuotaExceededError") {
+    return new ToolError(ErrorCodes.TOO_LARGE, "There isn't enough free space to write the result.", "Free up some space, or choose another disk.");
+  }
   const msg = String(err?.message ?? err ?? "Unknown error");
   if (err instanceof RangeError && /array buffer|allocation|memory/i.test(msg)) {
     return new ToolError(
