@@ -1,0 +1,23 @@
+{
+  "name": "ginkgo",
+  "version": "0.1.0",
+  "private": true,
+  "author": "ariv24.com",
+  "license": "MIT",
+  "description": "File tools for AI agents and the command line: PDFs, images, spreadsheets, SQL and text, on your own device. The kit command and an MCP server.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "bin": {
+    "kit": "packages/cli/kit.mjs",
+    "kit-mcp": "packages/mcp/server.mjs"
+  },
+  "files": [
+    "packages/core",
+    "packages/cli",
+    "packages/mcp",
+    "packages/vendor/pdf-lib",
+    "packages/vendor/README.md"
+  ]
+}
