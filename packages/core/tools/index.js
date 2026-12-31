@@ -7,6 +7,7 @@ import * as csvStats from "./data/csv-stats.js";
 import * as csvClean from "./data/csv-clean.js";
 import * as csvSplit from "./data/csv-split.js";
 import * as csvMerge from "./data/csv-merge.js";
+import * as csvPieces from "./data/csv-pieces.js";
 import * as yaml from "./data/yaml.js";
 import * as sql from "./data/sql.js";
 import * as chart from "./data/chart.js";
@@ -63,7 +64,7 @@ import * as redact from "./security/redact.js";
 export const tools = [
   pdfMerge, pdfCompress, pdfSplit, pdfPages, pdfDelete, pdfReorder, pdfRotate, pdfFromImages, pdfToImages, pdfSign, pdfRedact, pdfInfo,
   imgCompress, imgConvert, imgResize, imgCrop, imgRotate, imgExif, imgStrip, imgDiff,
-  excelCsv, jsonFormat, csvJson, csvView, csvStats, csvClean, csvSplit, csvMerge, sql, yaml, chart, plot,
+  excelCsv, jsonFormat, csvJson, csvView, csvStats, csvClean, csvSplit, csvMerge, csvPieces, sql, yaml, chart, plot,
   sqlFormat, sqlCase, sqlDialect, sqlLint, sqlTables, sqlFromCsv, sqlToCsv, sqlDbt, sqlSchemaDiff,
   encode, timestamp, jwt, regex,
   count, transform, diff, markdown,

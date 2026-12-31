@@ -1,5 +1,6 @@
 // Tool registry + the single entry point every interface uses to run a tool.
-// A tool module is { manifest, run(inputs, params, ctx) }.
+// A tool module is { manifest, run(inputs, params, ctx) }, and for a tool that also
+// works on files too big to hold, stream(source, sink, params, ctx).
 
 import { fail, toToolError } from "./errors.js";
 import { CATEGORIES, defineManifest, resolveParams } from "./manifest.js";
@@ -14,12 +15,32 @@ import { isWorkbook, workbookInputs } from "./tools/data/xlsx.js";
 export function createRegistry(tools = [], defaults = {}) {
   const byId = new Map();
 
+  /** The part run() and stream() share: the context, the options, and errors as ToolErrors. */
+  async function finish({ manifest }, params, ctxOptions, t0, job) {
+    const ctx = createContext({
+      ...defaults,
+      ...ctxOptions,
+      services: { ...defaults.services, ...ctxOptions.services },
+    });
+    if (!manifest.runtimes.includes(ctx.runtime)) {
+      throw fail("UNSUPPORTED", `"${manifest.id}" doesn't run in ${ctx.runtime}.`, `Supported: ${manifest.runtimes.join(", ")}.`);
+    }
+    try {
+      const resolved = resolveParams(manifest.params, params);
+      ctx.checkCancelled();
+      const output = await job(resolved, ctx);
+      return { output, ms: performance.now() - t0 };
+    } catch (err) {
+      throw toToolError(err);
+    }
+  }
+
   const api = {
     register(tool) {
       if (typeof tool?.run !== "function") throw fail("INTERNAL", "A tool must export a run() function.");
       const manifest = defineManifest(tool.manifest);
       if (byId.has(manifest.id)) throw fail("INTERNAL", `Tool "${manifest.id}" is registered twice.`);
-      byId.set(manifest.id, Object.freeze({ manifest, run: tool.run }));
+      byId.set(manifest.id, Object.freeze({ manifest, run: tool.run, stream: tool.stream }));
       return api;
     },
     get(id) {
@@ -107,22 +128,18 @@ export function createRegistry(tools = [], defaults = {}) {
           throw toToolError(err);
         }
       }
-      const ctx = createContext({
-        ...defaults,
-        ...ctxOptions,
-        services: { ...defaults.services, ...ctxOptions.services },
-      });
-      if (!tool.manifest.runtimes.includes(ctx.runtime)) {
-        throw fail("UNSUPPORTED", `"${id}" doesn't run in ${ctx.runtime}.`, `Supported: ${tool.manifest.runtimes.join(", ")}.`);
-      }
-      try {
-        const resolved = resolveParams(tool.manifest.params, params);
-        ctx.checkCancelled();
-        const output = await tool.run(inputs, resolved, ctx);
-        return { output, ms: performance.now() - t0 };
-      } catch (err) {
-        throw toToolError(err);
-      }
+      return finish(tool, params, ctxOptions, t0, (resolved, ctx) => tool.run(inputs, resolved, ctx));
+    },
+    /**
+     * Run a tool that reads its input bit by bit and writes several files, so the input
+     * never has to fit in memory. `source` and `sink` are what differs between Node and
+     * the browser (data/csv-pieces.js says what they hold). Returns { output, ms }, the
+     * output being what was written, not the files.
+     */
+    async stream(id, source, sink, params = {}, ctxOptions = {}) {
+      const tool = api.require(id);
+      if (!tool.stream) throw fail("UNSUPPORTED", `"${id}" can't work on a file bit by bit.`);
+      return finish(tool, params, ctxOptions, performance.now(), (resolved, ctx) => tool.stream(source, sink, resolved, ctx));
     },
   };
 

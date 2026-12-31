@@ -24,7 +24,7 @@
 import { createInterface } from "node:readline";
 import { readFile, writeFile, stat, mkdir } from "node:fs/promises";
 import { resolve, basename, dirname, join } from "node:path";
-import { batchFiles, combineFiles } from "../cli/batch-fs.mjs";
+import { batchFiles, combineFiles, cutFiles, cutsFiles, cutSummary } from "../cli/batch-fs.mjs";
 import { readSession, writeSession, deleteSession, listSessions, listText, sessionPath, LAST } from "../cli/session-fs.mjs";
 import { homedir } from "node:os";
 import {
@@ -38,7 +38,7 @@ export const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_RESULT = 200_000; // characters returned inline at most, with inline: true
 const INLINE_MAX = 4_000; // longer results are saved to a file, with a summary returned
 const PREVIEW_LINES = 5;
-const RESERVED = ["text", "path", "paths", "texts", "output_path", "overwrite", "inline"];
+const RESERVED = ["text", "path", "paths", "texts", "output_path", "output_dir", "overwrite", "inline"];
 
 const registry = createRegistry(tools);
 export const toolName = (id) => id.replace(".", "_");
@@ -63,6 +63,11 @@ const IO_FIELDS = {
   output_path: { type: "string", description: `Optional. Where to write the result. Without it, results over ${INLINE_MAX.toLocaleString("en")} characters and binary results are saved next to the input file anyway (path and summary returned).` },
   overwrite: { type: "boolean", description: "Allow output_path to replace an existing file.", default: false },
   inline: { type: "boolean", description: "Return a large result in full instead of saving it to a file. Costs context: only when you must read all of it.", default: false },
+};
+
+// A tool that cuts a file into several writes a folder, not one result.
+const CUT_FIELDS = {
+  output_dir: { type: "string", description: "Optional. The folder for the pieces; it can't already hold pieces of the same file. Without it, a new folder is made next to the input file." },
 };
 
 const count = ({ min = 2, max = min }) => (min === max ? `exactly ${min}` : `${min} to ${max}`);
@@ -153,7 +158,7 @@ export function toolDefinitions({ full = false } = {}) {
     name: toolName(m.id),
     title: m.title,
     description: `${m.description} Input: ${m.input ? [m.input.type, ...(m.input.also ?? [])].join(" or ") : "none"}. Output: ${m.output.type}.${m.examples?.length ? ` CLI form: ${m.examples[0]}` : ""}`,
-    inputSchema: { type: "object", properties: { ...inputFields(m), ...paramSchema(m), ...IO_FIELDS }, additionalProperties: false },
+    inputSchema: { type: "object", properties: { ...inputFields(m), ...paramSchema(m), ...(registry.get(m.id).stream ? CUT_FIELDS : IO_FIELDS) }, additionalProperties: false },
     annotations: { title: m.title, readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   }));
   return [...defs, FIND_TOOLS, flow, ...SESSION_TOOLS, help];
@@ -412,6 +417,35 @@ async function batch(plan, args, signal) {
   return text;
 }
 
+// ── one file into many (data csv-pieces) ──
+
+/** Cut files into a folder, without reading them whole. The agent gets the folder and the counts, never the rows. */
+async function cut(plan, args, signal) {
+  const { id } = plan.steps[0];
+  if (args.output_path || args.in_place) throw fail("BAD_PARAM", `${id} makes several files, so it writes to a folder.`, "Pass output_dir, or leave it out for a new folder next to the file.");
+  const paths = [args.input_dir, ...(args.paths ?? []), args.path].filter(Boolean).map(expand);
+  if (!args.output_dir && (paths.length > 1 || args.input_dir)) throw fail("BAD_PARAM", "Several files need an output_dir for their pieces.");
+  let outDir = args.output_dir && expand(args.output_dir);
+  if (!outDir) {
+    const base = `${paths[0].replace(/\.[^./\\]*$/, "")}-pieces`;
+    outDir = base;
+    for (let n = 2; await exists(outDir); n++) outDir = `${base}-${n}`;
+  }
+  const res = await cutFiles(registry, plan, { paths, outDir, signal });
+  const lines = res.files.map((f) => {
+    if (f.error) return `✗ ${f.file}: ${formatError(f.error).replace(/\n\s*/g, " ")}`;
+    const [first, last] = [f.pieces[0].rows, f.pieces.at(-1).rows];
+    const each = f.pieces.length > 1 ? `, ${first.toLocaleString("en")} rows in each${last < first ? ` and ${last.toLocaleString("en")} in the last` : ""}` : "";
+    return `✓ ${f.file}: ${cutSummary(f)}${each}, in ${f.out}`;
+  });
+  if (!res.ok) throw fail("BAD_INPUT", `Every file failed.\n${lines.slice(0, MAX_LISTED).join("\n")}`);
+  return [
+    ...lines.slice(0, MAX_LISTED),
+    ...(lines.length > MAX_LISTED ? [`… and ${lines.length - MAX_LISTED} more.`] : []),
+    `To work on all the pieces, call run_flow with input_dir: ${outDir} (data csv-merge puts the results together).`,
+  ].join("\n");
+}
+
 // ── tool calls ──
 
 const errorResult = (err) => {
@@ -458,6 +492,7 @@ async function runCall(name, args, signal, ctx) {
       const plan = planPipe(registry, String(args.flow ?? ""));
       const joins = togetherAt(plan);
       const paths = [args.input_dir, ...(args.paths ?? []), args.path].filter(Boolean).map(expand);
+      if (paths.length && cutsFiles(registry, plan)) return ok(await cut(plan, args, signal));
       if (joins >= 0 && (args.input_dir || args.output_dir || args.in_place || (joins > 0 && paths.length > 1))) {
         if (args.in_place) throw fail("BAD_PARAM", `${plan.steps[joins].id} puts all the files into one, so it can't write in place.`, "Pass output_path.");
         const one = await combineFiles(registry, plan, { paths, signal });
@@ -478,6 +513,7 @@ async function runCall(name, args, signal, ctx) {
     const m = byName.get(name);
     if (!m) return null; // unknown tool → protocol error
     const params = Object.fromEntries(Object.entries(args).filter(([k]) => !RESERVED.includes(k)));
+    if (registry.get(m.id).stream && args.path) return ok(await cut({ steps: [{ id: m.id, manifest: m, params }], inputType: m.input.type }, args, signal));
     const input = m.input === null ? null : await inputFrom(args, m.input.multiple);
     if (m.input !== null && input === undefined) {
       throw fail("BAD_INPUT", `${m.id} needs input.`, m.input.multiple ? "Pass texts or paths (two of them)." : "Pass text, or path to a local file.");

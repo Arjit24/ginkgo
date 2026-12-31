@@ -10,7 +10,7 @@
 //   tags: ["combine", "join"],
 //   input:  { type: "pdf", multiple: true },   // or null for generators; together: true if it makes
 //                                              // one file of them all, so a flow gives it every file
-//   output: { type: "pdf" },
+//   output: { type: "pdf" },                   // note: a line for the help page, if the type doesn't say it all
 //   params: { type: "object", properties: {...}, required: [...] }, // JSON Schema subset
 //   limits: { desktopMB: 500, mobileMB: 100 },
 //   runtimes: ["browser", "node"],

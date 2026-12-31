@@ -2,9 +2,11 @@
 // write the results. Shared by the kit CLI and the MCP server; the pure part
 // (running each file, naming outputs) is core/batch.js.
 
-import { readFile, writeFile, readdir, stat, mkdir, open } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readFile, writeFile, readdir, stat, mkdir, open, rm, rmdir } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { checkBatchable, runBatch, togetherAt, wantsFile, batchOutputName, fail } from "../core/index.js";
+import { checkBatchable, runBatch, togetherAt, wantsFile, batchOutputName, fail, toToolError } from "../core/index.js";
+import { pieceNames } from "../core/tools/data/csv-pieces.js";
 
 const SKIP_DIRS = new Set(["node_modules"]);
 
@@ -31,11 +33,13 @@ async function readHead(path) {
   }
 }
 
+const cantRead = (p, e) => fail("NOT_FOUND", `Can't read "${p}": ${e.code === "ENOENT" ? "no such file" : e.code === "EISDIR" ? "it's a folder" : e.message}.`);
+
 export async function readPath(p) {
   try {
     return new Uint8Array(await readFile(p));
   } catch (e) {
-    throw fail("NOT_FOUND", `Can't read "${p}": ${e.code === "ENOENT" ? "no such file" : e.code === "EISDIR" ? "it's a folder" : e.message}.`);
+    throw cantRead(p, e);
   }
 }
 
@@ -133,4 +137,107 @@ export async function batchFiles(registry, plan, { paths, outDir = null, inPlace
     } else files.push({ file: items[i].path, error: r.error });
   }
   return { ok: res.ok, failed: res.failed, skipped, files };
+}
+
+// ── one file into many, bit by bit ──
+
+/** Does this plan cut files into pieces without reading them whole? One step, whose tool has stream(). */
+export const cutsFiles = (registry, plan) => plan.steps.length === 1 && !plan.source && !!registry.get(plan.steps[0].id).stream;
+
+/** A file on disk as a source (core registry.stream): read as it's needed, 1 MB at a time. */
+async function fileSource(path) {
+  const { size } = await stat(path).catch((e) => { throw cantRead(path, e); });
+  return {
+    name: basename(path),
+    size,
+    async *chunks() {
+      try {
+        yield* createReadStream(path, { highWaterMark: 1 << 20 });
+      } catch (e) {
+        throw cantRead(path, e);
+      }
+    },
+  };
+}
+
+/** New files in a folder, as a sink. It never replaces a file, and undo() removes only what it wrote. */
+function folderSink(dir) {
+  const made = [];
+  let current = null;
+  let newDir = false;
+  return {
+    async file(name) {
+      if (!made.length) newDir = !!(await mkdir(dir, { recursive: true }));
+      const path = join(dir, name);
+      const fh = (current = await open(path, "wx"));
+      made.push(path);
+      return { write: (bytes) => fh.writeFile(bytes), close: () => ((current = null), fh.close()) };
+    },
+    async undo() {
+      await current?.close().catch(() => {});
+      for (const path of made) await rm(path, { force: true });
+      if (newDir) await rmdir(dir).catch(() => {}); // not if something else is in it by now
+    },
+  };
+}
+
+/** Refuse a folder where the pieces of `file` would be mixed up with other files: a flow over it would count rows twice. */
+async function checkFolder(dir, file) {
+  const st = await stat(dir).catch(() => null);
+  if (!st) return;
+  if (!st.isDirectory()) throw fail("BAD_PARAM", `"${dir}" is a file, and the pieces need a folder.`);
+  if (resolve(dir) === resolve(dirname(file))) {
+    throw fail("BAD_PARAM", `The output folder "${dir}" is where ${basename(file)} is, so the next flow over it would read every row twice.`, "Choose another folder, e.g. -o pieces/");
+  }
+  const [stem, ext] = pieceNames(file);
+  const old = (await readdir(dir)).find((n) => n.startsWith(`${stem}-`) && /^\d+$/.test(n.slice(stem.length + 1, -ext.length - 1)) && n.endsWith(`.${ext}`));
+  if (old) {
+    throw fail("BAD_PARAM", `"${dir}" already has ${old}, which looks like a piece of ${basename(file)}. Nothing was written.`, "Choose another folder, or delete the old pieces first. Next to new ones, their rows would be counted twice.");
+  }
+}
+
+/**
+ * Cut each file in `paths` (files and folders) into pieces in outDir, keeping subfolders,
+ * or cut `stdin`. The files are read and written bit by bit, so they can be of any size.
+ * onProgress(fraction, note) is for the file being cut. One file that fails throws; with
+ * several, the others still run.
+ * Returns { ok, failed, skipped, files: [{ file, out (folder), rows, pieces: [{ name, rows, bytes }] } | { file, error }] }.
+ */
+export async function cutFiles(registry, plan, { paths, stdin, outDir, signal, onProgress = () => {} }) {
+  const [{ id, params }] = plan.steps;
+  const { items, dirs, skipped } = stdin ? { items: [{ name: "piece.csv" }], dirs: [], skipped: 0 } : await collect(plan, paths);
+  if (!items.length) throw nothingToRead(plan, skipped);
+  if (dirs.includes(resolve(outDir))) throw fail("BAD_PARAM", `The output folder "${outDir}" is the folder being read.`, "Choose another output folder.");
+  const taken = new Set();
+  for (const it of items) {
+    it.dir = join(outDir, dirname(it.name));
+    const key = join(it.dir, pieceNames(it.name).join("."));
+    if (taken.has(key)) throw fail("BAD_PARAM", `Two of the files are called ${basename(it.name)}, so their pieces would have the same names.`, "Cut them one at a time, into different folders.");
+    taken.add(key);
+    await checkFolder(it.dir, it.path ?? it.name);
+  }
+  const files = [];
+  for (const [i, it] of items.entries()) {
+    try {
+      const source = stdin ? { name: it.name, once: true, chunks: () => stdin } : await fileSource(it.path);
+      const { output } = await registry.stream(id, source, folderSink(it.dir), params, {
+        runtime: "node", signal,
+        onProgress: (f, note) => onProgress(f, items.length > 1 ? `${i + 1}/${items.length} ${it.name}: ${note}` : note),
+      });
+      files.push({ file: it.path ?? "-", out: it.dir, rows: output.rows, pieces: output.files });
+    } catch (e) {
+      const error = toToolError(e);
+      if (items.length === 1 || error.code === "CANCELLED") throw error;
+      files.push({ file: it.path, error });
+    }
+  }
+  const failed = files.filter((f) => f.error).length;
+  return { ok: files.length - failed, failed, skipped, files };
+}
+
+/** "10,000,000 rows → 10 files (sales-01.csv to sales-10.csv)" */
+export function cutSummary({ rows, pieces }) {
+  const n = pieces.length;
+  const count = (k, what) => `${k.toLocaleString("en")} ${what}${k === 1 ? "" : "s"}`;
+  return `${count(rows, "row")} → ${count(n, "file")} (${n === 1 ? pieces[0].name : `${pieces[0].name} to ${pieces.at(-1).name}`})`;
 }
